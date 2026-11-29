@@ -205,6 +205,15 @@ jobs:
           chmod +x gradlew
           ./gradlew ${{ steps.sign.outputs.task }} --no-daemon --stacktrace
 
+          # 构建返回后, 一次性 daemon 还会在后台清理过期的缓存条目, 恢复的缓存越旧删得越多。
+          # 不等它退出的话, job 结束时 actions/cache 打包到一半文件被删, 缓存保存失败;
+          # 2026-10 下旬起每次都这样, 一直在恢复同一份旧缓存, 越旧越要删。最多等 3 分钟。
+          for i in $(seq 180); do
+            pgrep -f org.gradle.launcher.daemon.bootstrap.GradleDaemon > /dev/null || break
+            sleep 1
+          done
+          echo "等 Gradle daemon 退出: ${i} 秒"
+
       - name: 校验产物
         id: apk
         run: |
