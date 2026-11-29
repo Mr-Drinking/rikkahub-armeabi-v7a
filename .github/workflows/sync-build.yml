@@ -31,6 +31,25 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
+  mirror:
+    # 把 fork 的 master 同步成上游镜像, 纯粹为了让仓库里留有与所发布 APK 对应的源码(AGPL 要求)。
+    # 和构建互不依赖 —— 构建本身是直接从上游拉源码的。
+    # 单独成一个 job, 失败时整次运行标红、GitHub 会发通知; 以前只留一条警告, 卡了五周才发现。
+    runs-on: ubuntu-latest
+    steps:
+      - name: 把 fork 的 master 同步成上游镜像
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if out=$(gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f branch=master 2>&1); then
+            echo "master 已同步: $out"
+          else
+            echo "$out"
+            echo "::error::master 镜像同步失败。最常见的原因是上游改了 .github/workflows/, 而 GITHUB_TOKEN 按规定不能改写 workflow 文件。用有 workflow 权限的账号手动同步一次即可恢复: gh api -X POST repos/${{ github.repository }}/merge-upstream -f branch=master"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
   check:
     runs-on: ubuntu-latest
     outputs:
@@ -38,17 +57,6 @@ jobs:
       short: ${{ steps.probe.outputs.short }}
       should_build: ${{ steps.probe.outputs.should_build }}
     steps:
-      - name: 把 fork 的 master 同步成上游镜像
-        # 纯粹为了让仓库里留有与所发布 APK 对应的源码(AGPL 要求)。
-        # 失败不阻断构建 —— 构建本身是直接从上游拉源码的。
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api -X POST "repos/${{ github.repository }}/merge-upstream" \
-            -f branch=master >/dev/null 2>&1 \
-            && echo "master 已同步" \
-            || echo "::warning::master 镜像同步失败(不影响本次构建)"
-
       - name: 取上游 HEAD 并与上次构建比对
         id: probe
         env:
