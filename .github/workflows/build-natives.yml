@@ -7,22 +7,24 @@ name: Build v7a natives
 on:
   workflow_dispatch:
     inputs:
-      mupdf_version:
-        description: 'MuPDF fitz AAR 版本 (JNI 符号集需与上游 vendored 版一致)'
-        default: '1.26.12'
       # proot 不设版本输入: Termux 仓库只保留最新版, 指定旧版本也下载不到
       simple_ref:
-        description: 'wangfenjin/simple 的 git ref'
-        default: 'master'
+        description: 'wangfenjin/simple 的 git ref (与上游 RikkaHub 用的版本一致)'
+        default: 'v0.6.1'
+      ndk_version:
+        description: '编 libsimple 用的 NDK 版本 (与上游 RikkaHub 一致)'
+        default: '29.0.14206865'
 
 permissions:
   contents: write
 
 jobs:
   # ---------------------------------------------------------------------------
-  # libsimple.so —— SQLite FTS5 中文分词扩展 (cppjieba + 拼音)
+  # libsimple.so —— SQLite FTS5 分词扩展(拼音 + 单字), 消息全文搜索用
   # 上游官方 release 只发 arm64-v8a / x86_64, 所以必须自己用 NDK 编。
-  # 构建参数照抄 wangfenjin/simple 自己 CI 里的 Android job, 只把 ABI 换成 v7a。
+  # 参数照抄上游 RikkaHub 的 2b522f9: simple v0.6.1 自己 CI 里的 Android job
+  # (android-21、Release、默认的静态 libc++), 加 -DSIMPLE_WITH_JIEBA=OFF, NDK 固定
+  # 29.0.14206865, 调试信息里的本机路径用 -ffile-prefix-map 中和。只把 ABI 换成 v7a。
   # ---------------------------------------------------------------------------
   simple:
     runs-on: ubuntu-latest
@@ -35,15 +37,23 @@ jobs:
 
       - name: Configure
         run: |
-          test -n "$ANDROID_NDK_LATEST_HOME" || { echo "runner 上没有 NDK"; exit 1; }
+          # 固定版本, 不用 ANDROID_NDK_LATEST_HOME —— runner 上的"最新"会变(2026-11 已经是 30 了)
+          NDK="$ANDROID_HOME/ndk/${{ inputs.ndk_version }}"
+          if [ ! -d "$NDK" ]; then
+            echo "runner 上没有 NDK ${{ inputs.ndk_version }}, 用 sdkmanager 装"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${{ inputs.ndk_version }}" > /dev/null
+          fi
           cmake -S . -B build-v7a \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=armeabi-v7a \
-            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_PLATFORM=android-21 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PWD/out" \
             -DBUILD_TEST_EXAMPLE=OFF \
-            -DBUILD_SHELL=OFF
+            -DBUILD_SHELL=OFF \
+            -DSIMPLE_WITH_JIEBA=OFF \
+            -DCMAKE_C_FLAGS="-ffile-prefix-map=$PWD=." \
+            -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$PWD=."
 
       - name: Build
         run: cmake --build build-v7a --config Release --parallel
@@ -51,46 +61,30 @@ jobs:
       - name: Install
         run: cmake --install build-v7a --config Release
 
-      - name: Verify ABI
+      - name: Verify
         run: |
-          test -f out/bin/libsimple.so
-          file out/bin/libsimple.so
-          readelf -h out/bin/libsimple.so | grep -q 'ARM' || { echo "不是 ARM 二进制"; exit 1; }
-          readelf -h out/bin/libsimple.so | grep -q 'ELF32' || { echo "不是 32 位"; exit 1; }
-          # jieba_dict() 是 RikkaHub 在 Room onOpen 里立刻调用的函数, 必须存在
-          readelf -Ws out/bin/libsimple.so | grep -q 'jieba_dict' || { echo "缺少 jieba_dict 符号"; exit 1; }
+          SO=out/bin/libsimple.so
+          test -f $SO || { echo "::error::没有产出 $SO"; exit 1; }
+          file $SO
+          readelf -h $SO | grep -q 'ELF32' || { echo "::error::不是 32 位"; exit 1; }
+          readelf -h $SO | grep -q 'ARM'   || { echo "::error::不是 ARM 二进制"; exit 1; }
+          readelf -d $SO | grep -q 'Library soname: \[libsimple.so\]' || { echo "::error::SONAME 不是 libsimple.so"; exit 1; }
+          # 对外接口要和上游 arm64 版的完全一样(下划线开头的是静态 libc++ / 编译器运行时的内部符号, 不比)。
+          # 上游用 SQLiteCustomExtension(".../libsimple", null) 加载, 入口由文件名推出, 即 sqlite3_simple_init
+          API=$(readelf --dyn-syms -W $SO | awk '$5=="GLOBAL" && $7!="UND" && $8 !~ /^_/ {print $8}' | LC_ALL=C sort -u | paste -sd' ' -)
+          WANT="fts5_simple_xCreate fts5_simple_xDelete fts5_simple_xTokenize simple_highlight simple_highlight_pos simple_snippet sqlite3_api sqlite3_simple_init"
+          echo "导出接口: $API"
+          [ "$API" = "$WANT" ] || { echo "::error::导出接口和上游 arm64 版不一致, 期望: $WANT"; exit 1; }
+          # 上游 2026-10 起不带 jieba
+          if readelf -Ws $SO | grep -qi jieba; then echo "::error::编进了 jieba"; exit 1; fi
+          # libc++ 必须是静态的: APK 里没有 libc++_shared.so
+          readelf -d $SO | grep NEEDED
+          if readelf -d $SO | grep NEEDED | grep -q 'c++_shared'; then echo "::error::依赖了 libc++_shared.so"; exit 1; fi
 
       - uses: actions/upload-artifact@v7
         with:
           name: simple
           path: out/bin/libsimple.so
-
-  # ---------------------------------------------------------------------------
-  # libmupdf_java.so —— PDF 渲染
-  # MuPDF 官方在 maven.ghostscript.com 发布的 AAR 就自带 armeabi-v7a,
-  # 完全不需要从源码编译。版本按 JNI 符号集与上游 vendored 版比对选定。
-  # ---------------------------------------------------------------------------
-  mupdf:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Fetch official AAR and extract armeabi-v7a
-        run: |
-          V='${{ inputs.mupdf_version }}'
-          curl -fsSL -o fitz.aar "https://maven.ghostscript.com/com/artifex/mupdf/fitz/$V/fitz-$V.aar"
-          unzip -o fitz.aar 'jni/armeabi-v7a/libmupdf_java.so'
-          mkdir -p out && mv jni/armeabi-v7a/libmupdf_java.so out/
-
-      - name: Verify ABI
-        run: |
-          file out/libmupdf_java.so
-          readelf -h out/libmupdf_java.so | grep -q 'ELF32' || { echo "不是 32 位"; exit 1; }
-          readelf -Ws out/libmupdf_java.so | grep -q 'Java_com_artifex_mupdf_fitz_Context_initNative' \
-            || { echo "缺少 MuPDF JNI 入口符号"; exit 1; }
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: mupdf
-          path: out/libmupdf_java.so
 
   # ---------------------------------------------------------------------------
   # proot 四件套 —— Workspace 的 Linux 沙箱
@@ -171,7 +165,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   publish:
-    needs: [simple, mupdf, proot]
+    needs: [simple, proot]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -195,8 +189,7 @@ jobs:
 
             | 库 | 来源 |
             |---|---|
-            | `libsimple.so` | 由 [wangfenjin/simple](https://github.com/wangfenjin/simple) `${{ inputs.simple_ref }}` 用 NDK 编译 |
-            | `libmupdf_java.so` | 取自 MuPDF 官方 AAR `fitz-${{ inputs.mupdf_version }}` |
+            | `libsimple.so` | 由 [wangfenjin/simple](https://github.com/wangfenjin/simple) `${{ inputs.simple_ref }}` 用 NDK `${{ inputs.ndk_version }}` 编译，不带 jieba，参数与上游一致 |
             | `libproot_exec.so` / `libproot_loader.so` | Termux `proot ${{ needs.proot.outputs.proot }}` (arm) |
             | `libtalloc.so` / `libandroid-shmem.so` | Termux `libtalloc ${{ needs.proot.outputs.talloc }}` / `libandroid-shmem ${{ needs.proot.outputs.shmem }}` (arm)，已就地改写 SONAME / DT_NEEDED 以适配 Android |
           files: |
