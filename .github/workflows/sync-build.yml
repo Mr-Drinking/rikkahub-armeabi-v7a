@@ -153,6 +153,9 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          # 只编 github 渠道, 与上游官方版(daily-build 的 assembleGithubRelease)一致。
+          # 上游 2026-10-21 加了 github / play 两个渠道, play 版去掉了自更新、操作手机、
+          # 存储挂载等功能; 用 assembleRelease 会把两个都编出来, 之前就因此误发了 play 版。
           WANT='${{ inputs.build_type }}'; WANT="${WANT:-release}"
           if [ "${{ inputs.smoke_release }}" = "true" ]; then
             # 一次性密钥, 只为验证 release 链路能跑通, 产物不发布
@@ -164,7 +167,7 @@ jobs:
           keyPassword=smoketest
           EOP
             echo "variant=release-smoke" >> "$GITHUB_OUTPUT"
-            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "task=assembleGithubRelease" >> "$GITHUB_OUTPUT"
           elif [ -n "$KEYSTORE_BASE64" ] && [ "$WANT" = "release" ]; then
             # 容忍 secret 里混进换行/空格(PowerShell 管道很容易带上)
             printf %s "$KEYSTORE_BASE64" | tr -d "[:space:]" | base64 -d > "$PWD/src/app/release.jks"
@@ -187,13 +190,13 @@ jobs:
             fi
 
             echo "variant=release" >> "$GITHUB_OUTPUT"
-            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+            echo "task=assembleGithubRelease" >> "$GITHUB_OUTPUT"
           else
             if [ "$WANT" = "release" ]; then
               echo "::warning::没有配置 KEYSTORE_BASE64, 回退到 debug 构建(包名带 .debug 后缀, 可与官方版共存)"
             fi
             echo "variant=debug" >> "$GITHUB_OUTPUT"
-            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "task=assembleGithubDebug" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Gradle 构建
@@ -202,19 +205,31 @@ jobs:
           chmod +x gradlew
           ./gradlew ${{ steps.sign.outputs.task }} --no-daemon --stacktrace
 
-      - name: 校验产物确实是 v7a
+      - name: 校验产物
         id: apk
         run: |
-          APK=$(find src/app/build/outputs/apk -name '*.apk' | head -1)
-          [ -n "$APK" ] || { echo "::error::没找到 APK"; exit 1; }
+          # 只编了 github 渠道, 应该正好 1 个 APK。多了说明上游又加了渠道或变体,
+          # 不能像以前那样 find | head -1 随手挑一个发布
+          mapfile -t APKS < <(find src/app/build/outputs/apk -name '*.apk')
+          if [ ${#APKS[@]} -ne 1 ]; then
+            echo "::error::期望正好 1 个 APK, 实际 ${#APKS[@]} 个: ${APKS[*]}"; exit 1
+          fi
+          APK=${APKS[0]}
+          case "$APK" in
+            */github/*) ;;
+            *) echo "::error::产物不是 github 渠道: $APK"; exit 1 ;;
+          esac
           echo "产物: $APK ($(du -h "$APK" | cut -f1))"
 
-          # APK 里必须只有 armeabi-v7a 一种 ABI, 且四个关键 .so 都在
+          # APK 里必须只有 armeabi-v7a 一种 ABI
           ABIS=$(unzip -l "$APK" | grep -oE 'lib/[^/]+/' | sort -u | tr -d ' ')
           echo "包含 ABI: $ABIS"
           [ "$ABIS" = "lib/armeabi-v7a/" ] || { echo "::error::ABI 不对: $ABIS"; exit 1; }
-          for so in libsimple.so libmupdf_java.so; do
-            unzip -l "$APK" | grep -q "lib/armeabi-v7a/$so" || { echo "::error::APK 里缺少 $so"; exit 1; }
+
+          # 补丁放进 jniLibs 的每个 v7a 预编译库都必须真的打进了 APK
+          for so in $(find src -path '*/src/main/jniLibs/armeabi-v7a/*.so' -printf '%f\n' | sort -u); do
+            unzip -l "$APK" | grep -q "lib/armeabi-v7a/$so\$" || { echo "::error::APK 里缺少 $so"; exit 1; }
+            echo "  有 $so"
           done
 
           NAME="rikkahub-v7a-${{ needs.check.outputs.short }}-${{ steps.sign.outputs.variant }}.apk"
@@ -246,6 +261,7 @@ jobs:
 
             > ⚠️ 非官方构建，签名与官方版不同，**无法覆盖安装**（需先卸载官方版，注意先导出数据）。
             > 上游官方只提供 64 位版本，本仓库仅补充 32 位 ARM 支持，不修改任何功能代码。
+            > App 里的「发现新版本」提醒来自上游官方版，下载的是 arm64 安装包，在 32 位设备上装不上；有新版请回这里下载。
 
             upstream-sha: ${{ needs.check.outputs.sha }}
           files: ${{ steps.apk.outputs.name }}

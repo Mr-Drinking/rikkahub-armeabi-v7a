@@ -68,28 +68,31 @@ print("    已关闭 Crashlytics mapping 上传")
 PYCRASH
 
 # ------------------------------------------------------- 2. 放入 v7a 原生库
-# 上游把这些 .so 直接 commit 在仓库里, 但只有 arm64-v8a / x86_64 两份。
-declare -A DEST=(
-  [libsimple.so]="app/src/main/jniLibs"
-  [libmupdf_java.so]="document/src/main/jniLibs"
-  [libproot_exec.so]="workspace/src/main/jniLibs"
-  [libproot_loader.so]="workspace/src/main/jniLibs"
-  [libtalloc.so]="workspace/src/main/jniLibs"
-  [libandroid-shmem.so]="workspace/src/main/jniLibs"
-)
-# 缺了会直接崩的: libsimple 在 Room 的 onOpen 回调里当 SQLite 扩展加载, 缺失 = 开机即崩。
-REQUIRED="libsimple.so libmupdf_java.so"
+# 上游把预编译 .so 直接 commit 在各模块的 jniLibs 里, 但只有 arm64-v8a / x86_64 两份。
+# 不写死清单, 以上游这次 checkout 里实际带的 arm64-v8a 库为准, 逐个换上 v7a 版:
+#   - 上游删掉的库自动不再打包(2026-10 删了 mupdf, 写死清单时多塞了 6.5MB 的死库进 APK)
+#   - 上游新增了库而 natives 里没有, 就拒绝构建 —— 打出来的 APK 用到那个功能就会崩
+mapfile -t PREBUILT < <(cd "$SRC" && find . -path '*/src/main/jniLibs/arm64-v8a/*.so' | sed 's|^\./||' | sort)
+if [[ ${#PREBUILT[@]} -eq 0 ]]; then
+  echo "!! 上游一个预编译 .so 都没有了, 目录结构可能变了, 需要人工检查 patch-v7a.sh" >&2
+  exit 1
+fi
 
-for so in "${!DEST[@]}"; do
-  if [[ -f "$NATIVES/$so" ]]; then
-    install -D "$NATIVES/$so" "$SRC/${DEST[$so]}/armeabi-v7a/$so"
-    echo "    + ${DEST[$so]}/armeabi-v7a/$so ($(stat -c%s "$NATIVES/$so") bytes)"
-  elif [[ " $REQUIRED " == *" $so "* ]]; then
-    echo "!! 缺少必需的原生库 $so —— 装上去也会崩, 拒绝构建" >&2
-    exit 1
-  else
-    echo "    - $so 缺失(该功能在 v7a 上不可用)"
-  fi
+# 上游 arm64 的 proot 把 talloc / android-shmem 静态链接进去了, 这里用的 Termux 版是动态库,
+# 所以这两个要跟着 libproot_exec.so 放进同一个目录
+declare -A COMPANIONS=([libproot_exec.so]="libtalloc.so libandroid-shmem.so")
+
+for p in "${PREBUILT[@]}"; do
+  dir="$(dirname "$p")"; dir="${dir%/arm64-v8a}/armeabi-v7a"
+  so="$(basename "$p")"
+  for lib in $so ${COMPANIONS[$so]:-}; do
+    if [[ ! -f "$NATIVES/$lib" ]]; then
+      echo "!! natives 里没有 $lib(上游的 $p 需要它) —— 先重跑 Build v7a natives, 拒绝构建" >&2
+      exit 1
+    fi
+    install -D "$NATIVES/$lib" "$SRC/$dir/$lib"
+    echo "    + $dir/$lib ($(stat -c%s "$NATIVES/$lib") bytes)"
+  done
 done
 
 # --------------------------------------------------- 3. Firebase 占位配置
