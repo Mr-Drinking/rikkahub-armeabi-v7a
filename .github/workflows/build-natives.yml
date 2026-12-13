@@ -15,8 +15,7 @@ on:
         description: '编 libsimple 用的 NDK 版本 (与上游 RikkaHub 一致)'
         default: '29.0.14206865'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -28,12 +27,18 @@ jobs:
   # ---------------------------------------------------------------------------
   simple:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         with:
           repository: wangfenjin/simple
           ref: ${{ inputs.simple_ref }}
           submodules: true
+          persist-credentials: false
 
       - name: Configure
         run: |
@@ -81,7 +86,7 @@ jobs:
           readelf -d $SO | grep NEEDED
           if readelf -d $SO | grep NEEDED | grep -q 'c++_shared'; then echo "::error::依赖了 libc++_shared.so"; exit 1; fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: simple
           path: out/bin/libsimple.so
@@ -99,12 +104,15 @@ jobs:
   # ---------------------------------------------------------------------------
   proot:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     outputs:
       proot: ${{ steps.dl.outputs.proot }}
       talloc: ${{ steps.dl.outputs.libtalloc }}
       shmem: ${{ steps.dl.outputs.libandroid_shmem }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download termux arm packages
         id: dl
@@ -158,7 +166,7 @@ jobs:
             echo "::error::libproot_exec.so 大小变了, 说明 ELF 结构被改动"; exit 1
           fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proot
           path: out/*.so
@@ -167,8 +175,11 @@ jobs:
   publish:
     needs: [simple, proot]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: dl }
 
       - name: Collect
@@ -179,7 +190,7 @@ jobs:
           tar czf natives-v7a.tar.gz -C natives .
 
       - name: Publish to fixed tag
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: natives-v7a
           name: armeabi-v7a native libraries
